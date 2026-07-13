@@ -3,19 +3,24 @@
 package speech
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strings"
+
+	"github.com/hajimehoshi/go-mp3"
 )
 
 const (
 	sttURL     = "https://www.google.com/speech-api/v2/recognize"
+	fdURL      = "https://www.google.com/speech-api/full-duplex/v1"
 	ttsURL     = "https://translate.google.com/translate_tts"
 	ttsMaxChar = 200 // Translate TTS rejects longer queries.
 )
@@ -38,25 +43,26 @@ type Result struct {
 }
 
 // ToText transcribes audio in the given language (e.g. "en-US"). FLAC is sent
-// as-is; anything else is transcoded via ffmpeg (unavailable on Vercel).
+// as-is; anything else is decoded as mp3 in pure Go.
 func (c *Client) ToText(ctx context.Context, audio []byte, lang string) (Result, error) {
-	flac := audio
+	body, mime := audio, "audio/x-flac; rate=16000"
 	if !bytes.HasPrefix(audio, []byte("fLaC")) {
-		var err error
-		if flac, err = mp3ToFLAC(ctx, audio); err != nil {
+		pcm, rate, err := mp3ToPCM(audio)
+		if err != nil {
 			return Result{}, err
 		}
+		body, mime = pcm, fmt.Sprintf("audio/l16; rate=%d", rate)
 	}
 
 	u := fmt.Sprintf("%s?output=json&lang=%s&key=%s", sttURL, url.QueryEscape(lang), c.apiKey)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(flac))
-	req.Header.Set("Content-Type", "audio/x-flac; rate=16000")
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	req.Header.Set("Content-Type", mime)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return Result{}, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	raw, _ := io.ReadAll(resp.Body)
 
 	// The endpoint streams several JSON lines; the one carrying an alternative wins.
 	var out struct {
@@ -67,13 +73,73 @@ func (c *Client) ToText(ctx context.Context, audio []byte, lang string) (Result,
 			} `json:"alternative"`
 		} `json:"result"`
 	}
-	for line := range strings.SplitSeq(strings.TrimSpace(string(body)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
 		if json.Unmarshal([]byte(line), &out) == nil && len(out.Result) > 0 && len(out.Result[0].Alternative) > 0 {
 			alt := out.Result[0].Alternative[0]
 			return Result{Text: alt.Transcript, Confidence: alt.Confidence}, nil
 		}
 	}
 	return Result{}, nil
+}
+
+// StreamToText streams audio from r to Google's full-duplex endpoint and
+// calls emit for every interim/final transcription. mime describes the audio
+// (e.g. "audio/l16; rate=16000"). It returns when r is exhausted and all
+// results are delivered, or on ctx cancellation.
+func (c *Client) StreamToText(ctx context.Context, r io.Reader, lang, mime string, emit func(Result, bool)) error {
+	pair := fmt.Sprintf("%016x", rand.Uint64())
+
+	// The up request must be in flight when down is answered, or Google
+	// rejects the pair with 400; start it first.
+	upErr := make(chan error, 1)
+	go func() {
+		u := fmt.Sprintf("%s/up?key=%s&pair=%s&output=json&interim&lang=%s", fdURL, c.apiKey, pair, url.QueryEscape(lang))
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
+		req.Header.Set("Content-Type", mime)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			upErr <- err
+			return
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			err = fmt.Errorf("up status %d", resp.StatusCode)
+		}
+		upErr <- err
+	}()
+
+	down, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/down?pair=%s", fdURL, pair), nil)
+	resp, err := c.http.Do(down)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("down status %d", resp.StatusCode)
+	}
+
+	var msg struct {
+		Result []struct {
+			Alternative []struct {
+				Transcript string  `json:"transcript"`
+				Confidence float64 `json:"confidence"`
+			} `json:"alternative"`
+			Final bool `json:"final"`
+		} `json:"result"`
+	}
+	for sc := bufio.NewScanner(resp.Body); sc.Scan(); {
+		if json.Unmarshal(sc.Bytes(), &msg) != nil || len(msg.Result) == 0 || len(msg.Result[0].Alternative) == 0 {
+			continue
+		}
+		var text strings.Builder
+		for _, res := range msg.Result {
+			if len(res.Alternative) > 0 {
+				text.WriteString(res.Alternative[0].Transcript)
+			}
+		}
+		emit(Result{Text: text.String(), Confidence: msg.Result[0].Alternative[0].Confidence}, msg.Result[0].Final)
+	}
+	return <-upErr
 }
 
 // ToAudio synthesizes text into mp3 audio in the given language (e.g. "en").
@@ -100,16 +166,24 @@ func (c *Client) ToAudio(ctx context.Context, text, lang string) ([]byte, error)
 	return mp3.Bytes(), nil
 }
 
-// mp3ToFLAC transcodes mp3 to 16 kHz mono FLAC via ffmpeg.
-func mp3ToFLAC(ctx context.Context, mp3 []byte) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-i", "pipe:0", "-ar", "16000", "-ac", "1", "-f", "flac", "pipe:1")
-	cmd.Stdin = bytes.NewReader(mp3)
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg: %w: %s", err, stderr.String())
+// mp3ToPCM decodes mp3 into 16-bit mono PCM and its sample rate. go-mp3
+// always outputs 16-bit stereo, so the two channels are averaged down.
+func mp3ToPCM(data []byte) ([]byte, int, error) {
+	dec, err := mp3.NewDecoder(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, fmt.Errorf("mp3 decode: %w", err)
 	}
-	return out.Bytes(), nil
+	stereo, err := io.ReadAll(dec)
+	if err != nil {
+		return nil, 0, fmt.Errorf("mp3 decode: %w", err)
+	}
+	mono := make([]byte, 0, len(stereo)/2)
+	for i := 0; i+3 < len(stereo); i += 4 {
+		l := int16(binary.LittleEndian.Uint16(stereo[i:]))
+		r := int16(binary.LittleEndian.Uint16(stereo[i+2:]))
+		mono = binary.LittleEndian.AppendUint16(mono, uint16((int(l)+int(r))/2))
+	}
+	return mono, dec.SampleRate(), nil
 }
 
 // chunk splits text into pieces of at most size bytes, breaking on the last

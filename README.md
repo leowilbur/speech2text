@@ -10,7 +10,7 @@ Plain-text quick usage guide.
 
 ### `POST /s2t` — speech to text
 
-Upload audio as `multipart/form-data`, field `file`. Accepts mp3 (transcoded via ffmpeg) or 16 kHz mono FLAC (sent as-is).
+Upload audio as `multipart/form-data`, field `file`. Accepts mp3 (decoded in pure Go, any sample rate) or 16 kHz mono FLAC (sent as-is).
 
 | Query param | Default | Description |
 |---|---|---|
@@ -22,6 +22,24 @@ curl -F "file=@speech.mp3" "http://localhost:8080/s2t?lang=en-US"
 
 ```json
 { "text": "hello my friend", "confidence": 0.968, "lang": "en-US" }
+```
+
+### `GET /s2t/stream` — real-time speech to text (WebSocket)
+
+Connect via WebSocket, send binary audio chunks, receive JSON transcriptions as you speak — interim results while audio streams, then a final one with confidence. Close the socket (or send text `"stop"`) to finish. Not available on Vercel (serverless has no WebSocket support); use local/Docker.
+
+| Query param | Default | Description |
+|---|---|---|
+| `lang` | `en-US` | Recognition language (BCP-47) |
+| `format` | `pcm` | `pcm` = raw 16 kHz mono s16le, or `flac` |
+
+```js
+const ws = new WebSocket("ws://localhost:8080/s2t/stream?lang=en-US");
+ws.onmessage = (e) => console.log(e.data);
+// {"text":"hello","final":false}
+// {"text":"hello my friend","final":false}
+// {"text":"hello my friend","confidence":0.968,"final":true}
+ws.send(pcmChunk); // keep sending 16kHz mono s16le chunks
 ```
 
 ### `POST /t2s` — text to speech
@@ -42,7 +60,7 @@ curl -X POST http://localhost:8080/t2s \
 
 ### Local
 
-Requires Go 1.25+ and `ffmpeg` on PATH.
+Requires Go 1.25+.
 
 ```bash
 go run .
@@ -63,7 +81,7 @@ Deployed as a single Go serverless function (`api/index.go`); `vercel.json` rewr
 vercel deploy
 ```
 
-> **Note:** Vercel's runtime has no ffmpeg, so `/s2t` only accepts FLAC there. Use Docker for full mp3 support.
+> **Note:** `/s2t/stream` (WebSocket) does not work on Vercel; serverless functions have no WebSocket support.
 
 ## Configuration
 
