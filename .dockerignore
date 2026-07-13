@@ -1,0 +1,5 @@
+.git
+*.mp3
+*.flac
+vercel.json
+Dockerfile
