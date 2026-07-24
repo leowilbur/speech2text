@@ -3,6 +3,7 @@ package handler
 
 import (
 	"cmp"
+	_ "embed"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,9 @@ import (
 
 	"google-assistant-v2/internal/speech"
 )
+
+//go:embed index.html
+var indexHTML []byte
 
 // defaultAPIKey is Google's public speech-api test key; override with SPEECH_API_KEY.
 const defaultAPIKey = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"
@@ -56,7 +60,8 @@ func New(s *speech.Client) *Handler {
 
 // Register mounts the routes on r.
 func (h *Handler) Register(r gin.IRouter) {
-	r.GET("/", func(c *gin.Context) { c.String(http.StatusOK, usage) })
+	r.GET("/", func(c *gin.Context) { c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML) })
+	r.GET("/help", func(c *gin.Context) { c.String(http.StatusOK, usage) })
 	r.POST("/s2t", h.speechToText)
 	r.GET("/s2t/stream", h.streamSpeechToText)
 	r.POST("/t2s", h.textToSpeech)
